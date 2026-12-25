@@ -50,7 +50,23 @@ final class CaptureStore: ObservableObject {
 
     var hotKeysFailed: [String] { hotkeys.filter { !$0.registered }.map(\.name) }
 
+    /// Pref: the global capture shortcuts are on (⌃⌥S, ⌃⌥A, hold ⌥ to draw and talk, tap ⌃⌥). Settings › Shortcuts.
+    static let shortcutsPref = "capture.shortcuts"
+
     func install() {
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.applyShortcutPref() }
+        }
+        applyShortcutPref()
+    }
+
+    /// Register or release the capture hotkeys and modifier gestures to match the pref (live).
+    func applyShortcutPref() {
+        if Prefs.on(Self.shortcutsPref) { registerShortcuts() } else { unregisterShortcuts() }
+    }
+
+    private func registerShortcuts() {
+        guard hotkeys.isEmpty else { return }
         hotkeys = [
             HotKey(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey), id: 2, name: "⌃⌥S") { [weak self] in
                 Task { @MainActor in await self?.screenshot() }
@@ -60,6 +76,15 @@ final class CaptureStore: ObservableObject {
             },
         ]
         installGestures()
+    }
+
+    private func unregisterShortcuts() {
+        hotkeys = []                                    // deinit unregisters the Carbon hot keys
+        if let m = flagsMonitor { NSEvent.removeMonitor(m); flagsMonitor = nil }
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
+        chordArmed = false
+        cancelOptionHold()
+        if annotating { cancelAnnotation() }
     }
 
     func requestTrust() {
@@ -184,6 +209,14 @@ final class CaptureStore: ObservableObject {
             self.add(Capture(path: path, transcript: transcript, annotated: true))
         }
     }
+
+    /// Close the overlay without capturing (shortcuts switched off while it was open).
+    private func cancelAnnotation() {
+        guard annotating, let o = overlay else { return }
+        annotating = false
+        overlay = nil
+        o.cancel()
+    }
 }
 
 // MARK: - Annotation overlay
@@ -193,6 +226,7 @@ final class CaptureStore: ObservableObject {
 final class AnnotationOverlay {
     let holdMode: Bool
     private var window: NSWindow?
+    private var keyMonitor: Any?
     private let model = AnnotationModel()
     private let dictation = Dictation()
 
@@ -212,9 +246,33 @@ final class AnnotationOverlay {
         NSApp.activate(ignoringOtherApps: true)
         window = w
         dictation.start()
+        AppLog.write("capture: draw-and-talk overlay shown (hold \(holdMode))")
+        // Esc leaves without capturing — the overlay covers the screen, so there has to be a way out.
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard e.keyCode == 53 else { return e }                // Esc
+            self?.cancel()
+            return nil
+        }
+    }
+
+    /// Close without saving anything.
+    func cancel() {
+        guard window != nil else { return }
+        AppLog.write("capture: draw-and-talk cancelled")
+        removeKeyMonitor()
+        dictation.onFinish = nil
+        dictation.stop()
+        window?.orderOut(nil)
+        window = nil
+    }
+
+    private func removeKeyMonitor() {
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
     }
 
     func finish(_ done: @escaping (String?, String?) -> Void) {
+        AppLog.write("capture: draw-and-talk finished")
+        removeKeyMonitor()
         model.capturing = true                                   // hide the hint pill, keep the ink
         dictation.onFinish = { [weak self] t in self?.model.transcript = t }
         dictation.stop()
@@ -276,7 +334,7 @@ struct AnnotationCanvas: View {
                     Image(systemName: "waveform").symbolEffect(.variableColor.iterative, isActive: dictation.listening)
                         .foregroundStyle(.red)
                     Text(dictation.transcript.isEmpty
-                         ? (holdMode ? "Draw and talk · release ⌥ to capture" : "Draw and talk · ⌃⌥A to capture")
+                         ? (holdMode ? "Draw and talk · release ⌥ to capture · Esc cancels" : "Draw and talk · ⌃⌥A to capture · Esc cancels")
                          : dictation.transcript)
                         .lineLimit(2)
                 }
