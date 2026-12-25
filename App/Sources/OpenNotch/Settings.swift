@@ -27,6 +27,12 @@ enum Prefs {
     static let desktopDance = "desktop.dance", desktopReactions = "desktop.reactions", desktopSleep = "desktop.sleep"
     static let energySaver = "energy.saver"
     static let onboardingDone = "onboarding.done"
+    /// Seconds of quiet after an answer before hands-free drops to standby (Settings › Voice; default 120).
+    static let followUpKey = "voice.followUpSeconds"
+    static var followUpSeconds: Int {
+        let v = UserDefaults.standard.integer(forKey: followUpKey)
+        return v > 0 ? v : 120
+    }
 
     /// Every toggle here defaults to on.
     static func on(_ key: String) -> Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
@@ -559,6 +565,7 @@ private struct DesktopPane: View {
 
 private struct VoicePane: View {
     @State private var rate: Double = Double((UserDefaults.standard.object(forKey: "handsfree.rate") as? Float) ?? 0.52)
+    @AppStorage(Prefs.followUpKey) private var followUp = 120
 
     var body: some View {
         Section(title: "Speaking") {
@@ -581,6 +588,15 @@ private struct VoicePane: View {
         Section(title: "Hands-free") {
             Text("⌥⇧Space starts and stops it. Say “\(Prefs.name)” to wake it from standby, “stop listening” to end.")
                 .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+            Picker("Keep listening for a follow-up", selection: $followUp) {
+                Text("30 seconds").tag(30)
+                Text("1 minute").tag(60)
+                Text("2 minutes").tag(120)
+                Text("5 minutes").tag(300)
+            }
+            .pickerStyle(.menu)
+            Text("After an answer it listens this long without a wake word, then drops to standby and waits for “\(Prefs.name)”.")
+                .font(.system(size: 11)).foregroundStyle(Theme.secondary)
         }
     }
 }
