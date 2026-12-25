@@ -53,5 +53,14 @@ vcheck("watchdog: words arriving", R(true, 0.1, 5, 0.5, 60) == nil)
 vcheck("watchdog: quiet room", R(true, 0.1, 0, 20, 60) == nil)
 vcheck("watchdog: not listening", R(false, 10, 10, 10, 60) == nil)
 vcheck("watchdog: rate limited", R(true, 10, 0, 1, 2) == nil)
-print(vfailed == 0 ? "voiceturn: 49/49 pass" : "voiceturn: \(vfailed) FAILED")
+// Wake word is a whole word: "Sage" must not match inside "message", "passage", "sausage".
+let savedWakeName = VoiceTurn.wakeName
+VoiceTurn.wakeName = "Sage"
+vcheck("wake: message is not the name", VoiceTurn.wakeRange(in: "check my message") == nil)
+vcheck("wake: passage is not the name", VoiceTurn.wakeRange(in: "a passage from the book") == nil)
+vcheck("wake: hey sage matches", VoiceTurn.wakeRange(in: "Hey Sage, open Chrome") != nil)
+vcheck("wake: sage at the start matches", VoiceTurn.wakeRange(in: "sage what's the weather") != nil)
+VoiceTurn.wakeName = savedWakeName
+vcheck("wake: ledge matches", VoiceTurn.wakeRange(in: "hey ledge open mail") != nil)
+print(vfailed == 0 ? "voiceturn: 54/54 pass" : "voiceturn: \(vfailed) FAILED")
 if vfailed > 0 { exit(1) }

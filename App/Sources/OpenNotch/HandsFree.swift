@@ -49,6 +49,8 @@ final class HandsFree: ObservableObject {
     weak var backend: Backend?
     /// A tool approval we've asked about out loud.
     private var pendingApproval: Approval?
+    /// True once the last utterance finished playing (set on speechIdle, cleared by say()).
+    private var speechFinished = true
     /// A question (`ask_user`) we've read out — the next thing said answers it.
     private var pendingQuestion: Question?
     /// Asked before starting, so push-to-talk dictation can release the mic.
@@ -87,7 +89,8 @@ final class HandsFree: ObservableObject {
         get { (UserDefaults.standard.object(forKey: "handsfree.rate") as? Float) ?? 0.52 }
         set { UserDefaults.standard.set(min(0.62, max(0.4, newValue)), forKey: "handsfree.rate") }
     }
-    private let quietToStandby: TimeInterval = 30
+    /// Seconds of quiet after an answer before it drops to standby (Settings › Voice; default 2 minutes).
+    private var quietToStandby: TimeInterval { TimeInterval(Prefs.followUpSeconds) }
     private let maxSpokenChars = 700
 
     init() {
@@ -122,6 +125,7 @@ final class HandsFree: ObservableObject {
                         case .failure(let msg):
                             self.fail(msg)
                         case .success(let echo):
+                            AppLog.write("hands-free: started (echo cancelling \(echo))")
                             self.echoCancelling = echo
                             self.backend?.handsFree = true
                             self.lastActivity = Date()
@@ -191,6 +195,7 @@ final class HandsFree: ObservableObject {
         case .speechLevel(let l): speechLevel = l
         case .heard(let text, let final): heard(text, final: final)
         case .recognizerStopped:
+            AppLog.write("hands-free: recognizerStopped (phase \(phase))")
             // Timeout / no speech / network hiccup: quietly start a fresh one.
             if phase == .listening || phase == .standby || phase == .hearing {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -202,6 +207,8 @@ final class HandsFree: ObservableObject {
             }
         case .speechIdle:
             speechLevel = 0
+            speechFinished = true
+            AppLog.write("hands-free: speechIdle (phase \(phase), turnDone \(turnDone), busy \(backend?.busy ?? false))")
             if phase == .speaking && (turnDone || pendingApproval != nil || pendingQuestion != nil) {
                 lastActivity = Date()
                 listen()                                   // turn over, or waiting for a spoken yes/no
@@ -224,6 +231,7 @@ final class HandsFree: ObservableObject {
         lastHeard = Date()
         lastMicAt = Date()
         if phase != .standby { phase = .listening }
+        AppLog.write("hands-free: listen (phase \(phase))")
         io.listen()
     }
 
@@ -239,10 +247,12 @@ final class HandsFree: ObservableObject {
             speechLevel = 0
             phase = .hearing
         case .standby:
-            guard let r = t.range(of: VoiceTurn.wakeName, options: .caseInsensitive) else {
+            guard let r = VoiceTurn.wakeRange(in: t) else {
+                AppLog.write("hands-free: standby — no wake word \"\(VoiceTurn.wakeName)\" in \"\(t.prefix(40))\"")
                 if t.count > 120 { listen() }          // don't let standby text grow forever
                 return
             }
+            AppLog.write("hands-free: wake word heard")
             let rest = t[r.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?"))
             Chime.done()
             lastActivity = Date()
@@ -307,6 +317,7 @@ final class HandsFree: ObservableObject {
                 say(VoiceTurn.filler(avoiding: &lastFiller), partOfAnswer: false)
             }
         } else if phase == .listening, now.timeIntervalSince(lastActivity) > quietToStandby {
+            AppLog.write("hands-free: \(Int(quietToStandby)) s quiet — \(io.supportsOnDevice ? "standby (say the name to wake)" : "going quiet")")
             if io.supportsOnDevice {
                 phase = .standby
                 listen()
@@ -373,6 +384,7 @@ final class HandsFree: ObservableObject {
     }
 
     private func commit(text: String) {
+        AppLog.write("hands-free: commit \"\(text.prefix(60))\"")
         // Local commands: instant, no model call.
         switch VoiceTurn.command(text) {
         case .exit:
@@ -460,7 +472,9 @@ final class HandsFree: ObservableObject {
         if !pendingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { say(pendingText) }
         pendingText = ""
         turnDone = true
+        AppLog.write("hands-free: turnFinished (phase \(phase), streamed \(streamed), speechFinished \(speechFinished))")
         if phase == .thinking { listen() }                  // nothing was spoken at all
+        else if phase == .speaking && speechFinished { listen() }   // the answer finished playing before "done" arrived
     }
 
     /// partOfAnswer false = a status line ("Checking your email."): not counted
@@ -476,7 +490,9 @@ final class HandsFree: ObservableObject {
         spokenRecently = String((spokenRecently + " " + text).suffix(400))
         if partOfAnswer { lastAnswer = String((lastAnswer + " " + text).suffix(1500)) }
         if phase != .standby { phase = .speaking }
+        speechFinished = false
         io.speak(text)
+        if echoCancelling { io.ensureListening() }        // so you can talk over the answer
     }
 }
 
@@ -576,6 +592,8 @@ final class VoiceIO: @unchecked Sendable {
     private var echo = false
     private var pendingUtterances = 0
     private var outstandingBuffers = 0
+    /// Edge-trigger for speechIdle: one event when speech goes busy → idle, not one per drained buffer.
+    private var idleEmitted = true
     private var shutdownAfterSpeech = false
     private var configObserver: NSObjectProtocol?
 
@@ -718,6 +736,7 @@ final class VoiceIO: @unchecked Sendable {
 
     private func restartAfterRouteChange() {
         guard running else { return }
+        AppLog.write("voice: engine restart (route change)")
         teardownEngine()
         do {
             try buildEngine(voiceProcessing: true)
@@ -750,6 +769,7 @@ final class VoiceIO: @unchecked Sendable {
     /// attached raises (that was the crash when hands-free failed at the
     /// permission step and shut down).
     private func teardownEngine() {
+        AppLog.write("voice: teardown (pending \(pendingUtterances), buffers \(outstandingBuffers))")
         running = false
         guard built else { return }
         built = false
@@ -827,6 +847,14 @@ final class VoiceIO: @unchecked Sendable {
 
     func stopListening() { q.async { [self] in self.endRecognition() } }
 
+    /// Start a recogniser only when none is running (for barge-in while speaking).
+    func ensureListening() {
+        q.async { [self] in
+            guard self.running, self.task == nil else { return }
+            self.listen()
+        }
+    }
+
     private func endRecognition() {
         taskGen += 1                                   // whatever the old task says next is ignored
         lock.lock()
@@ -850,6 +878,8 @@ final class VoiceIO: @unchecked Sendable {
             u.rate = self.rate
             u.postUtteranceDelay = 0.05
             self.pendingUtterances += 1
+            self.idleEmitted = false
+            AppLog.write("voice: speak (\(text.prefix(30))) → pending \(self.pendingUtterances)")
             self.synth.write(u) { [weak self] buffer in
                 guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
                 self.q.async { self.play(pcm) }
@@ -860,10 +890,15 @@ final class VoiceIO: @unchecked Sendable {
     private func play(_ pcm: AVAudioPCMBuffer) {
         if pcm.frameLength == 0 {                          // end of one utterance
             pendingUtterances = max(0, pendingUtterances - 1)
+            AppLog.write("voice: utterance end → pending \(pendingUtterances), buffers \(outstandingBuffers)")
             idleCheck()
             return
         }
-        guard running, engine.isRunning, let buf = convertForPlayback(pcm) else { return }
+        let conv = convertForPlayback(pcm)
+        guard running, engine.isRunning, let buf = conv else {
+            AppLog.write("voice: dropped buffer (running \(running), engine \(engine.isRunning), conv \(conv != nil))")
+            return
+        }
         outstandingBuffers += 1
         let pl = player
         let ok = avSafe("schedule speech") {
@@ -883,6 +918,9 @@ final class VoiceIO: @unchecked Sendable {
     private func idleCheck() {
         guard pendingUtterances == 0, outstandingBuffers == 0 else { return }
         if shutdownAfterSpeech { finalShutdown(); return }
+        guard !idleEmitted else { return }               // one event per burst, not one per buffer
+        idleEmitted = true
+        AppLog.write("voice: speech idle")
         emit(.speechIdle)
     }
 
@@ -984,6 +1022,16 @@ enum VoiceTurn {
     static let loudLevel: CGFloat = 0.03
     /// The assistant's name — the standby wake word and a prefix commands may start with.
     nonisolated(unsafe) static var wakeName: String = UserDefaults.standard.string(forKey: "assistantName") ?? "Ledge"
+
+    /// Where the wake word appears in `text` as a whole word. A plain substring match made "Sage" wake
+    /// on "message", "passage" and "sausage" — the recogniser's own transcripts tripped it.
+    static func wakeRange(in text: String) -> Range<String.Index>? {
+        let name = wakeName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, let rx = try? NSRegularExpression(pattern: "\\b" + NSRegularExpression.escapedPattern(for: name) + "\\b",
+                                                               options: [.caseInsensitive]) else { return nil }
+        guard let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        return Range(m.range, in: text)
+    }
 
     /// Short "still working" fillers, rotated so none repeats back to back.
     static let fillers = ["One moment.", "Let me check.", "On it.", "Just a sec.", "Looking into it.",
