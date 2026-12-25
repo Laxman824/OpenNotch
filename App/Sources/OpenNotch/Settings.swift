@@ -694,6 +694,10 @@ private struct ShortcutsPane: View {
                 .accessibilityElement(children: .combine)
             }
         }
+        Section(title: "Captures") {
+            PrefToggle("Capture shortcuts — ⌃⌥S, ⌃⌥A, hold ⌥ to draw and talk", CaptureStore.shortcutsPref,
+                       sub: "Off: holding ⌥ or tapping ⌃⌥ does nothing, and ⌃⌥S / ⌃⌥A are released for other apps. The Captures module in the notch still works.")
+        }
         Section(title: "Terminal") {
             Text("opennotch · opennotch \"question\" · opennotch -h · opennotch -m <module> · opennotch -t 10 · opennotch --awake 60 · opennotch --settings")
                 .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.secondary).textSelection(.enabled)
